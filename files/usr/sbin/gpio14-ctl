@@ -1,0 +1,44 @@
+#!/bin/sh
+# GPIO 14 (gpio-526) controller: off | usb_5v | fan_auto (0-fork thermal loop)
+
+GPIO=526
+TEMP_ON=50000
+TEMP_OFF=40000
+INTERVAL=5
+SENSOR="/sys/class/thermal/thermal_zone0/temp"
+GPIO_DIR="/sys/class/gpio/gpio${GPIO}"
+
+MODE="$(uci -q get system.@system[0].gpio14_mode 2>/dev/null)"
+[ -n "$MODE" ] || MODE="off"
+
+case "$MODE" in
+	off)
+		exit 0
+		;;
+	usb_5v)
+		[ -d "$GPIO_DIR" ] || echo "$GPIO" > /sys/class/gpio/export 2>/dev/null || exit 0
+		echo high > "${GPIO_DIR}/direction" 2>/dev/null || true
+		exit 0
+		;;
+	fan_auto)
+		[ -d "$GPIO_DIR" ] || echo "$GPIO" > /sys/class/gpio/export 2>/dev/null || exit 0
+		echo out > "${GPIO_DIR}/direction" 2>/dev/null || true
+		state=0
+		while true; do
+			temp=0
+			[ -r "$SENSOR" ] && read -r temp < "$SENSOR" 2>/dev/null || temp=0
+			[ -n "$temp" ] || temp=0
+			if [ "$state" -eq 0 ] && [ "$temp" -ge "$TEMP_ON" ]; then
+				state=1
+				echo 1 > "${GPIO_DIR}/value" 2>/dev/null || true
+			elif [ "$state" -eq 1 ] && [ "$temp" -le "$TEMP_OFF" ]; then
+				state=0
+				echo 0 > "${GPIO_DIR}/value" 2>/dev/null || true
+			fi
+			sleep "$INTERVAL"
+		done
+		;;
+	*)
+		exit 0
+		;;
+esac

@@ -1,0 +1,51 @@
+#!/bin/sh
+
+# 1. System & 4MB RAM logd circular buffer (paired with 6MB /tmp/log tmpfs = 10MB max)
+uci set system.@system[0].hostname='NR3053'
+uci set system.@system[0].timezone='ICT-7'
+uci set system.@system[0].zonename='Asia/Ho_Chi_Minh'
+uci set system.@system[0].ttylogin='0'
+uci set system.@system[0].log_type='circular'
+uci set system.@system[0].log_size='4096'
+uci set system.@system[0].log_buffer_size='4096'
+uci set system.@system[0].conloglevel='4'
+uci set system.@system[0].cronloglevel='9'
+uci set system.@system[0].nr3053_role='router'
+uci set system.@system[0].gpio14_mode='off'
+uci set system.@system[0].stealth_led='0'
+
+uci -q delete system.ntp.server
+uci add_list system.ntp.server='vn.pool.ntp.org'
+uci add_list system.ntp.server='time.google.com'
+uci add_list system.ntp.server='162.159.200.1'
+uci commit system
+
+# 2. Enforce exact physical LAN ports (no virtual lan4)
+uci set network.@device[0].ports='lan1 lan2 lan3'
+uci commit network
+
+# 3. Default LuCI theme = Aurora
+uci set luci.main.mediaurlbase='/luci-static/aurora'
+uci set luci.main.lang='auto'
+uci commit luci
+
+# 4. uHTTPd tuning
+uci set uhttpd.main.max_requests='100'
+uci set uhttpd.main.tcp_keepalive='1'
+uci commit uhttpd
+
+# 5. Custom APK kmods feed matching exact kernel vermagic & build signing key
+if [ -d /etc/apk/repositories.d ]; then
+	cat << 'EOF' > /etc/apk/repositories.d/customfeeds.list
+https://ntd190502.github.io/nr3053-immortalwrt-clean/targets/mediatek/filogic/packages/packages.adb
+EOF
+fi
+
+# 6. Enable core clean services
+/etc/init.d/logram enable 2>/dev/null || true
+/etc/init.d/critlog enable 2>/dev/null || true
+/etc/init.d/nr3053-tune enable 2>/dev/null || true
+/etc/init.d/gpio14-ctl enable 2>/dev/null || true
+/etc/init.d/cron enable 2>/dev/null || true
+
+exit 0

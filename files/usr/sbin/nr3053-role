@@ -1,0 +1,43 @@
+#!/bin/sh
+# 1-command hardware role switcher for Viettel NR3053
+
+show_status() {
+	ROLE="$(uci -q get system.@system[0].nr3053_role 2>/dev/null)"
+	[ -n "$ROLE" ] || ROLE="router"
+	STEALTH="$(uci -q get system.@system[0].stealth_led 2>/dev/null)"
+	[ -n "$STEALTH" ] || STEALTH="0"
+	GPIO14="$(uci -q get system.@system[0].gpio14_mode 2>/dev/null)"
+	[ -n "$GPIO14" ] || GPIO14="off"
+
+	HNAT="unavailable"
+	[ -r /sys/kernel/debug/hnat/hook_toggle ] && read -r HNAT < /sys/kernel/debug/hnat/hook_toggle 2>/dev/null
+
+	TEMP_MC=0
+	[ -r /sys/class/thermal/thermal_zone0/temp ] && read -r TEMP_MC < /sys/class/thermal/thermal_zone0/temp 2>/dev/null
+	TEMP_C=$((TEMP_MC / 1000))
+
+	MEM_FREE="$(awk '/MemAvailable:/ {printf "%.1f MB", $2/1024}' /proc/meminfo 2>/dev/null)"
+
+	echo "NR3053 Role     : $ROLE"
+	echo "HNAT hook_toggle: $HNAT"
+	echo "Stealth LED     : $STEALTH"
+	echo "GPIO14 mode     : $GPIO14"
+	echo "SoC Temp        : ${TEMP_C} C"
+	echo "RAM Available   : $MEM_FREE"
+}
+
+case "${1:-status}" in
+	router|ap)
+		uci set system.@system[0].nr3053_role="$1"
+		uci commit system
+		/usr/sbin/nr3053-tune
+		show_status
+		;;
+	status)
+		show_status
+		;;
+	*)
+		echo "Usage: nr3053-role [router|ap|status]" >&2
+		exit 1
+		;;
+esac

@@ -1,0 +1,143 @@
+#!/bin/sh
+# Dynamic Silicon, Dual-Core IRQ & LED Tuner for Viettel NR3053 (MT7981B)
+
+ROLE="$(uci -q get system.@system[0].nr3053_role 2>/dev/null)"
+[ -n "$ROLE" ] || ROLE="router"
+STEALTH="$(uci -q get system.@system[0].stealth_led 2>/dev/null)"
+[ -n "$STEALTH" ] || STEALTH="0"
+
+# 1. Silence WARP/WED v2.2 debug stat overhead
+[ -w /proc/warp_ctrl/warp0/stat ] && echo 0 > /proc/warp_ctrl/warp0/stat 2>/dev/null || true
+
+# 2. LEDs: stealth mode or dual-color netdev traffic (green=RX, red=TX, idle off)
+if [ "$STEALTH" = "1" ]; then
+	for led in green:status red:status; do
+		[ -d "/sys/class/leds/$led" ] || continue
+		echo none > "/sys/class/leds/$led/trigger" 2>/dev/null || true
+		echo 0 > "/sys/class/leds/$led/brightness" 2>/dev/null || true
+	done
+else
+	if [ -d /sys/class/leds/green:status ]; then
+		echo netdev > /sys/class/leds/green:status/trigger 2>/dev/null || true
+		echo eth0 > /sys/class/leds/green:status/device_name 2>/dev/null || true
+		echo 0 > /sys/class/leds/green:status/link 2>/dev/null || true
+		echo 0 > /sys/class/leds/green:status/tx 2>/dev/null || true
+		echo 1 > /sys/class/leds/green:status/rx 2>/dev/null || true
+		echo 50 > /sys/class/leds/green:status/interval 2>/dev/null || true
+	fi
+	if [ -d /sys/class/leds/red:status ]; then
+		echo netdev > /sys/class/leds/red:status/trigger 2>/dev/null || true
+		echo eth0 > /sys/class/leds/red:status/device_name 2>/dev/null || true
+		echo 0 > /sys/class/leds/red:status/link 2>/dev/null || true
+		echo 1 > /sys/class/leds/red:status/tx 2>/dev/null || true
+		echo 0 > /sys/class/leds/red:status/rx 2>/dev/null || true
+		echo 50 > /sys/class/leds/red:status/interval 2>/dev/null || true
+	fi
+fi
+
+# 3. Linux 6.12 UDP GRO forwarding + Disable EEE + Queue Lengths
+if command -v ethtool >/dev/null 2>&1; then
+	for dev in eth0 wan lan1 lan2 lan3 br-lan rax0 ra0 rax1 ra1; do
+		[ -d "/sys/class/net/$dev" ] || continue
+		ethtool -K "$dev" rx-udp-gro-forwarding on 2>/dev/null || true
+		ethtool -K "$dev" rx-gro-list off 2>/dev/null || true
+	done
+	for swp in wan lan1 lan2 lan3; do
+		[ -d "/sys/class/net/$swp" ] || continue
+		if ethtool --show-eee "$swp" 2>/dev/null | grep -q "EEE status: enabled"; then
+			ethtool --set-eee "$swp" eee off 2>/dev/null || true
+		fi
+	done
+fi
+
+for dev in eth0 wan lan1 lan2 lan3 br-lan rax0 ra0 rax1 ra1; do
+	[ -d "/sys/class/net/$dev" ] && ip link set dev "$dev" txqueuelen 2000 2>/dev/null || true
+done
+
+# 4. Role-specific HNAT & Dual-Core Hardware IRQ Balancing
+HNAT_DIR="/sys/kernel/debug/hnat"
+if [ "$ROLE" = "ap" ]; then
+	[ -w "$HNAT_DIR/hook_toggle" ] && echo 0 > "$HNAT_DIR/hook_toggle" 2>/dev/null || true
+	awk '
+	/1100a000\.spi|15100000\.ethernet/ {
+		irq=$1; sub(/:/,"",irq); print irq, 1
+	}
+	/0000:00:00\.0|ccif_wo_isr|15010000\.wed/ {
+		irq=$1; sub(/:/,"",irq); print irq, 2
+	}
+	' /proc/interrupts | while read -r irq mask; do
+		[ -n "$irq" ] && [ -w "/proc/irq/$irq/smp_affinity" ] && echo "$mask" > "/proc/irq/$irq/smp_affinity" 2>/dev/null || true
+	done
+else
+	if [ -d "$HNAT_DIR" ]; then
+		read -r CUR_WAN < "$HNAT_DIR/hnat_wan_if" 2>/dev/null || CUR_WAN=""
+		read -r CUR_LAN < "$HNAT_DIR/hnat_lan_if" 2>/dev/null || CUR_LAN=""
+		read -r CUR_PPD < "$HNAT_DIR/hnat_ppd_if" 2>/dev/null || CUR_PPD=""
+		if [ "$CUR_WAN" != "wan" ] || [ "$CUR_LAN" != "lan" ] || [ "$CUR_PPD" != "eth0" ]; then
+			echo 0 > "$HNAT_DIR/hook_toggle" 2>/dev/null || true
+			echo eth0 > "$HNAT_DIR/hnat_ppd_if" 2>/dev/null || true
+			echo wan > "$HNAT_DIR/hnat_wan_if" 2>/dev/null || true
+			echo lan > "$HNAT_DIR/hnat_lan_if" 2>/dev/null || true
+			echo / > "$HNAT_DIR/hnat_lan2_if" 2>/dev/null || true
+		fi
+		echo 1 > "$HNAT_DIR/hook_toggle" 2>/dev/null || true
+		echo "1 5" > "$HNAT_DIR/hnat_setting" 2>/dev/null || true
+		echo "7 0" > "$HNAT_DIR/hnat_setting" 2>/dev/null || true
+	fi
+
+	WIFI_ACTIVE=0
+	if grep -qE '0000:00:00\.0|ccif_wo_isr|15010000\.wed' /proc/interrupts 2>/dev/null; then
+		WIFI_ACTIVE=1
+	fi
+
+	awk -v wifi="$WIFI_ACTIVE" '
+	/1100a000\.spi/ {
+		irq=$1; sub(/:/,"",irq); print irq, 2
+	}
+	/0000:00:00\.0|ccif_wo_isr|15010000\.wed/ {
+		irq=$1; sub(/:/,"",irq); print irq, 2
+	}
+	/15100000\.ethernet/ {
+		irq=$1; sub(/:/,"",irq); hw=$5+0;
+		if (wifi == 1) {
+			print irq, 1
+		} else {
+			if (hw >= 229) print irq, 2; else print irq, 1
+		}
+	}
+	' /proc/interrupts | while read -r irq mask; do
+		[ -n "$irq" ] && [ -w "/proc/irq/$irq/smp_affinity" ] && echo "$mask" > "/proc/irq/$irq/smp_affinity" 2>/dev/null || true
+	done
+fi
+
+# 5. Dual-Core RFS / RPS & 64 QDMA Hardware TX Queue Split on eth0
+echo 32768 > /proc/sys/net/core/rps_sock_flow_entries 2>/dev/null || true
+for netdev in eth0 br-lan rax0 ra0 rax1 ra1; do
+	[ -d "/sys/class/net/$netdev" ] || continue
+	for rxq in /sys/class/net/$netdev/queues/rx-*; do
+		[ -d "$rxq" ] || continue
+		echo 3 > "$rxq/rps_cpus" 2>/dev/null || true
+		echo 4096 > "$rxq/rps_flow_cnt" 2>/dev/null || true
+	done
+done
+
+if [ -d /sys/class/net/eth0/queues ]; then
+	q=0
+	while [ "$q" -lt 64 ]; do
+		xps_f="/sys/class/net/eth0/queues/tx-$q/xps_cpus"
+		if [ -w "$xps_f" ]; then
+			if [ "$q" -lt 32 ]; then
+				echo 1 > "$xps_f" 2>/dev/null || true
+			else
+				echo 2 > "$xps_f" 2>/dev/null || true
+			fi
+		fi
+		q=$((q + 1))
+	done
+fi
+
+for netdev in br-lan rax0 ra0 rax1 ra1; do
+	[ -w "/sys/class/net/$netdev/queues/tx-0/xps_cpus" ] && echo 3 > "/sys/class/net/$netdev/queues/tx-0/xps_cpus" 2>/dev/null || true
+done
+
+exit 0

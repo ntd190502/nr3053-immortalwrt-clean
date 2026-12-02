@@ -1,0 +1,7 @@
+#!/bin/sh
+[ "$ACTION" = "ifup" ] || exit 0
+case "$INTERFACE" in
+	lan|wan)
+		/usr/sbin/nr3053-tune
+		;;
+esac

@@ -1,0 +1,213 @@
+name: Build Clean ImmortalWrt NR3053 (Aurora + Full Silicon)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'dts/**'
+      - 'configs/**'
+      - 'files/**'
+      - 'scripts/**'
+      - '.github/workflows/build.yml'
+
+concurrency:
+  group: build-nr3053-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+
+env:
+  IMMORTALWRT_REPO: https://github.com/chasey-dev/immortalwrt-mt798x-rebase.git
+  IMMORTALWRT_BRANCH: "25.12"
+  AURORA_THEME_REPO: https://github.com/eamonxg/luci-theme-aurora.git
+  AURORA_CONFIG_REPO: https://github.com/eamonxg/luci-app-aurora-config.git
+  UBOOT_DHCPD_REPO: https://github.com/quytttb/bl-mt798x-dhcpd.git
+
+jobs:
+  build:
+    name: Build NR3053 Clean + Aurora
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+
+    steps:
+      - name: 1. Checkout NR3053 clean overlay repo
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: 2. Free runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo docker image prune --all --force 2>/dev/null || true
+          df -h /
+
+      - name: 3. Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential clang flex bison g++ gawk gettext git \
+            libncurses5-dev libssl-dev python3 python3-setuptools \
+            rsync unzip zlib1g-dev file wget curl libelf-dev \
+            subversion swig time ccache \
+            device-tree-compiler gcc-aarch64-linux-gnu nodejs npm qemu-user-binfmt
+
+      - name: 4. Clone latest ImmortalWrt 25.12 MT798x rebase
+        run: |
+          git clone --depth 1 -b "${IMMORTALWRT_BRANCH}" "${IMMORTALWRT_REPO}" immortalwrt
+          git -C immortalwrt log -1 --oneline
+
+      - name: 5. Restore toolchain and download caches
+        uses: actions/cache@v4
+        with:
+          path: |
+            immortalwrt/staging_dir/host
+            immortalwrt/staging_dir/toolchain-*
+            immortalwrt/dl
+          key: nr3053-2512-${{ hashFiles('immortalwrt/feeds.conf.default', 'configs/nr3053-clean.defconfig') }}
+          restore-keys: |
+            nr3053-2512-
+
+      - name: 6. Update feeds and clone latest Aurora theme
+        run: |
+          cd immortalwrt
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+          mkdir -p package/aurora
+          git clone --depth 1 "${AURORA_THEME_REPO}" package/aurora/luci-theme-aurora
+          git clone --depth 1 "${AURORA_CONFIG_REPO}" package/aurora/luci-app-aurora-config
+          ./scripts/feeds install -a
+
+      - name: 7. Inject NR3053 unlocked DTS, clean profile, files and config
+        run: |
+          set -euo pipefail
+          # Remove default-settings-chn from DEFAULT_PACKAGES.tweak
+          sed -i 's/default-settings-chn //g; s/default-settings-chn//g' immortalwrt/include/target.mk
+
+          # Update Device/viettel_nr3053 in filogic-ext.mk for sdmc,nr3053 compat and zero bloat
+          python3 - <<'PY'
+          from pathlib import Path
+          mk = Path("immortalwrt/target/linux/mediatek/image/filogic-ext.mk")
+          txt = mk.read_text(encoding="utf-8")
+          old = "SUPPORTED_DEVICES := viettel,nr3053"
+          new = "SUPPORTED_DEVICES := viettel,nr3053 sdmc,nr3053\n  DEVICE_PACKAGES := -default-settings -default-settings-chn -automount -autosamba"
+          if old not in txt:
+              raise SystemExit("Could not find viettel,nr3053 in filogic-ext.mk")
+          txt = txt.replace(old, new, 1)
+          mk.write_text(txt, encoding="utf-8")
+          PY
+
+          # Copy unlocked DTS (USB 3.0/2.0 + Ramoops + sdmc,nr3053)
+          cp -f dts/mt7981b-viettel-nr3053.dts immortalwrt/target/linux/mediatek/dts-ext/mt7981b-viettel-nr3053.dts
+
+          # Copy custom rootfs overlay and enforce LF + executable permissions
+          rm -rf immortalwrt/files
+          cp -a files immortalwrt/files
+          find immortalwrt/files -type f -exec sed -i 's/\r$//' {} +
+          chmod +x \
+            immortalwrt/files/etc/init.d/* \
+            immortalwrt/files/usr/sbin/* \
+            immortalwrt/files/etc/uci-defaults/* \
+            immortalwrt/files/etc/rc.button/* \
+            immortalwrt/files/etc/hotplug.d/iface/*
+
+          # Generate merged clean .config
+          python3 scripts/generate_config.py \
+            immortalwrt/defconfig/mt7981-ax3000.config \
+            configs/nr3053-clean.defconfig \
+            immortalwrt/.config
+
+          cd immortalwrt
+          make defconfig
+
+          # Pre-build policy assertions
+          grep -Fxq "CONFIG_TARGET_DEVICE_mediatek_filogic_DEVICE_viettel_nr3053=y" .config
+          grep -Fxq "CONFIG_PACKAGE_luci-theme-aurora=y" .config
+          grep -Fxq "CONFIG_PACKAGE_luci-app-aurora-config=y" .config
+          grep -Fxq "CONFIG_PACKAGE_kmod-usb3=y" .config
+          ! grep -Fq "CONFIG_PACKAGE_default-settings-chn=y" .config
+          ! grep -Fq "CONFIG_PACKAGE_luci-theme-argon=y" .config
+
+      - name: 8. Download sources
+        run: |
+          cd immortalwrt
+          make -j8 download V=s || make -j1 download V=s
+
+      - name: 9. Compile ImmortalWrt firmware
+        run: |
+          cd immortalwrt
+          make -j"$(nproc)" V=s || make -j1 V=s
+
+      - name: 10. Build latest U-Boot 2025 DHCPD + WebUI Failsafe FIP
+        run: |
+          set -euo pipefail
+          git clone --depth 1 "${UBOOT_DHCPD_REPO}" uboot-dhcpd
+          make -C uboot-dhcpd BOARD=viettel_nr3053 VERSION=SP2 VARIANT=default BUILD_LOG=y
+          find uboot-dhcpd/output -maxdepth 2 -type f -ls
+
+      - name: 11. Collect and verify firmware artifacts
+        run: |
+          set -euo pipefail
+          rm -rf dist
+          mkdir -p dist
+
+          cp immortalwrt/bin/targets/mediatek/filogic/*viettel_nr3053*-sysupgrade.itb dist/
+          cp immortalwrt/bin/targets/mediatek/filogic/*viettel_nr3053*-initramfs-recovery.itb dist/
+          cp immortalwrt/bin/targets/mediatek/filogic/*viettel_nr3053*-bl31-uboot.fip dist/
+          cp immortalwrt/bin/targets/mediatek/filogic/*viettel_nr3053*-preloader.bin dist/
+          cp immortalwrt/bin/targets/mediatek/filogic/*.manifest dist/
+
+          FIP_DHCPD="$(find uboot-dhcpd/output -maxdepth 2 -type f -name 'fip-*viettel*nr3053*.bin' | head -n 1)"
+          BL2_DHCPD="$(find uboot-dhcpd/output -maxdepth 2 -type f -name 'bl2-*viettel*nr3053*.img' | head -n 1)"
+          test -n "${FIP_DHCPD}" && cp "${FIP_DHCPD}" dist/nr3053-uboot-2025-dhcpd-webui-fip.bin
+          test -n "${BL2_DHCPD}" && cp "${BL2_DHCPD}" dist/nr3053-bl2-preloader-sp2.img
+
+          SYS_ITB="$(find dist -maxdepth 1 -type f -name '*-sysupgrade.itb' | head -n 1)"
+          REC_ITB="$(find dist -maxdepth 1 -type f -name '*-initramfs-recovery.itb' | head -n 1)"
+          immortalwrt/staging_dir/host/bin/fwtool -q -i /tmp/meta.json "${SYS_ITB}"
+          cat /tmp/meta.json
+          if [ -x immortalwrt/staging_dir/host/bin/dumpimage ]; then
+            immortalwrt/staging_dir/host/bin/dumpimage -l "${SYS_ITB}"
+            immortalwrt/staging_dir/host/bin/dumpimage -l "${REC_ITB}"
+          fi
+
+          (cd dist && sha256sum -- * > sha256sums && sha256sum -c sha256sums)
+          ls -lh dist/
+
+      - name: 12. Publish APK kmods repository to gh-pages
+        run: |
+          set -euo pipefail
+          PKG_SRC="immortalwrt/bin/targets/mediatek/filogic/packages"
+          test -f "${PKG_SRC}/packages.adb"
+
+          WORK="/tmp/gh-pages-pub"
+          rm -rf "${WORK}"
+          mkdir -p "${WORK}/targets/mediatek/filogic/packages"
+          cp -a "${PKG_SRC}/." "${WORK}/targets/mediatek/filogic/packages/"
+          touch "${WORK}/.nojekyll"
+
+          cd "${WORK}"
+          git init
+          git config user.name 'github-actions[bot]'
+          git config user.email 'github-actions[bot]@users.noreply.github.com'
+          git checkout -b gh-pages
+          git add -A
+          git commit -m "Publish NR3053 25.12 APK kmods (${{ github.run_number }})"
+          git push --force "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" gh-pages
+
+      - name: 13. Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: nr3053-clean-aurora-release
+          path: dist/
+          retention-days: 14
+
+      - name: 14. Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v25.12-clean-${{ github.run_number }}
+          name: ImmortalWrt 25.12 Clean + Aurora (NR3053) #${{ github.run_number }}
+          generate_release_notes: true
+          make_latest: true
+          files: dist/*

@@ -1,0 +1,42 @@
+#!/bin/sh
+# Critical-only log daemon: filters RAM ring buffer for fatal/hardware events
+# and persists them to /etc/critical_logs/ with rotation (<= 1MB on NAND).
+
+CRIT_DIR="/etc/critical_logs"
+CRIT_FILE="${CRIT_DIR}/critical.log"
+CRIT_BAK="${CRIT_DIR}/critical.log.1"
+MAX_BYTES=524288
+LAST_MSG=""
+
+mkdir -p "$CRIT_DIR"
+
+rotate_if_needed() {
+	[ -f "$CRIT_FILE" ] || return 0
+	sz="$(wc -c < "$CRIT_FILE" 2>/dev/null || echo 0)"
+	[ "$sz" -ge "$MAX_BYTES" ] && mv -f "$CRIT_FILE" "$CRIT_BAK"
+}
+
+logread -f 2>/dev/null | while IFS= read -r line; do
+	case "$line" in
+		*"critlogd:"*|*"manual-snapshot"*)
+			continue
+			;;
+	esac
+
+	match=0
+	case "$line" in
+		*".emerg "*|*".alert "*|*".crit "*|\
+		*"Out of memory"*|*"oom-killer"*|*"Kernel panic"*|*"Oops:"*|*"BUG:"*|*"Call trace:"*|\
+		*"UBI error"*|*"ubi_io_"*|*"ECC error"*|*"SQUASHFS error"*|*"overlayfs:"*"error"*|\
+		*"thermal"*"critical"*|*"thermal"*"hot"*|*"in a crash loop"*|*"watchdog"*"reset"*|*"watchdog"*"timeout"*)
+			match=1
+			;;
+	esac
+
+	[ "$match" -eq 1 ] || continue
+	[ "$line" = "$LAST_MSG" ] && continue
+	LAST_MSG="$line"
+
+	rotate_if_needed
+	printf '%s\n' "$line" >> "$CRIT_FILE"
+done

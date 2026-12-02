@@ -1,0 +1,1 @@
+*/10 * * * * /usr/sbin/log-quota-guard

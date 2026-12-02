@@ -1,0 +1,21 @@
+#!/bin/sh
+# Keep /tmp/log files bounded within the 6MB tmpfs quota without breaking open FDs.
+
+LOG_DIR="/tmp/log"
+MAX_FILE_BYTES=2097152
+KEEP_BYTES=1048576
+
+[ -d "$LOG_DIR" ] || exit 0
+
+for f in "$LOG_DIR"/* "$LOG_DIR"/*/*; do
+	[ -f "$f" ] || continue
+	[ -L "$f" ] && continue
+	sz="$(wc -c < "$f" 2>/dev/null || echo 0)"
+	if [ "$sz" -gt "$MAX_FILE_BYTES" ]; then
+		tmp="/tmp/.logtrim.$$"
+		if tail -c "$KEEP_BYTES" "$f" > "$tmp" 2>/dev/null; then
+			cat "$tmp" > "$f" 2>/dev/null || true
+		fi
+		rm -f "$tmp"
+	fi
+done

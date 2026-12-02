@@ -1,0 +1,6 @@
+* text=auto eol=lf
+*.sh text eol=lf
+*.dts text eol=lf
+*.defconfig text eol=lf
+*.yml text eol=lf
+files/** text eol=lf
